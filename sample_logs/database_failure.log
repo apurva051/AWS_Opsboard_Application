@@ -1,0 +1,11 @@
+2026-11-27 10:30:00 ERROR [incident-service]
+Database connection failed.
+
+2026-11-27 10:30:05 ERROR [incident-service]
+Connection timeout after 30 seconds.
+
+2026-11-27 10:30:10 CRITICAL [incident-service]
+Database connection pool exhausted.
+
+2026-11-27 10:30:15 ERROR [incident-service]
+Failed to process incident creation request.

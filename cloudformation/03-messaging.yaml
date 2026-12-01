@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: 
+  Responsible for creating the messaging layer and securely managing messaging credentials and backups.
+Parameters:
+  ProjectName:
+    Type: String
+    Default: opsboard
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, production]
+  AlertEmail:
+    Type: String
+    Description: Email address that receives alert notifications
+
+Resources:
+  EventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${EnvName}-events-topic'
+      DisplayName: !Sub '${ProjectName}-${EnvName}-events-topic'
+  
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${EnvName}-dead-letter-queue'
+      MessageRetentionPeriod: 1209600 # 14 days in seconds
+  
+  EventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${EnvName}-events-queue'
+      VisibilityTimeout: 60
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+      
+  EventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref EventsQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: sns.amazonaws.com
+          Action: sqs:SendMessage
+          Resource: !GetAtt EventsQueue.Arn
+          Condition:
+            ArnEquals:
+              aws:SourceArn: !Ref EventsTopic
+
+  EventsSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: EventsQueuePolicy
+    Properties:
+      Protocol: sqs
+      TopicArn: !Ref EventsTopic
+      Endpoint: !GetAtt EventsQueue.Arn
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${EnvName}-alerts-topic'
+      DisplayName: !Sub '${ProjectName}-${EnvName}-alerts-topic'
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      TopicArn: !Ref AlertsTopic
+      Endpoint: !Ref AlertEmail
+Outputs:
+  EventsTopicArn:
+    Value: !Ref EventsTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-EventsTopicArn'
+  
+  EventsQueueUrl:
+    Value: !Ref EventsQueue
+    Export:
+      Name: !Sub '${AWS::StackName}-EventsQueueUrl'
+  
+  EventsQueueArn:
+    Value: !GetAtt EventsQueue.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-EventsQueueArn'
+
+  EventsQueueName:
+    Value: !GetAtt EventsQueue.QueueName
+    Export:
+      Name: !Sub '${AWS::StackName}-EventsQueueName'
+  
+  DeadLetterQueueName:
+    Value: !GetAtt DeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${AWS::StackName}-DeadLetterQueueName'
+  
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-AlertsTopicArn'
