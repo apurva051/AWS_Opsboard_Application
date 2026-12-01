@@ -1,0 +1,55 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 
+  Responsible for creating the ECR repository and securely managing container images.
+Parameters:
+  ProjectName:
+    Type: String
+    Default: opsboard
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, production]
+
+Resources:
+  DeployServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}-${EnvName}-deploy-service'
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      ImageTagMutability: MUTABLE
+      EmptyOnDelete: true
+  IncidentServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}-${EnvName}-incident-service'
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      ImageTagMutability: MUTABLE
+      EmptyOnDelete: true
+  NotifierServiceRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}-${EnvName}-notifier-service'
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      ImageTagMutability: MUTABLE
+      EmptyOnDelete: true
+  
+
+Outputs:
+  DeployServiceRepoUri:
+    Description: URI of the ECR repository for the deploy service
+    Value: !GetAtt DeployServiceRepo.RepositoryUri
+    Export:
+      Name: !Sub '${AWS::StackName}-DeployServiceRepoUri'
+  IncidentServiceRepoUri:
+    Description: URI of the ECR repository for the incident service
+    Value: !GetAtt IncidentServiceRepo.RepositoryUri
+    Export:
+      Name: !Sub '${AWS::StackName}-IncidentServiceRepoUri'
+  NotifierServiceRepoUri:
+    Description: URI of the ECR repository for the notifier service 
+    Value: !GetAtt NotifierServiceRepo.RepositoryUri
+    Export:
+      Name: !Sub '${AWS::StackName}-NotifierServiceRepoUri'
