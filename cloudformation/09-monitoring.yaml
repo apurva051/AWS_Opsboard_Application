@@ -1,0 +1,147 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Monitoring layer: CloudWatch alarms that email the alerts topic, and a dashboard.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: opsboard
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, production]
+  PlatformStackName:
+    Type: String
+    Default: opsboard-dev-platform
+  MessagingStackName:
+    Type: String
+    Default: opsboard-dev-messaging
+
+Resources:
+  # More than a handful of 5xx responses from the containers in a few minutes.
+  AlbTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${EnvName}-alb-5xx'
+      AlarmDescription: The services are returning 5xx errors
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: {'Fn::ImportValue': !Sub '${PlatformStackName}-LoadBalancerFullName'}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+
+  # Any message in the dead-letter queue means the notifier failed repeatedly on an event.
+  DeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${EnvName}-dlq-not-empty'
+      AlarmDescription: Events are failing and landing in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: {'Fn::ImportValue': !Sub '${MessagingStackName}-DeadLetterQueueName'}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+
+  # The oldest event has been waiting over 5 minutes: the notifier is down or too slow.
+  QueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${EnvName}-events-queue-age'
+      AlarmDescription: Events are waiting too long, the notifier may be down
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsQueueName'}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+
+  DeployServiceCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${EnvName}-deploy-service-cpu'
+      AlarmDescription: deploy-service CPU is high
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value: {'Fn::ImportValue': !Sub '${PlatformStackName}-ClusterName'}
+        - Name: ServiceName
+          Value: !Sub '${ProjectName}-${EnvName}-deploy-service'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+
+  IncidentServiceCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${EnvName}-incident-service-cpu'
+      AlarmDescription: incident-service CPU is high
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value: {'Fn::ImportValue': !Sub '${PlatformStackName}-ClusterName'}
+        - Name: ServiceName
+          Value: !Sub '${ProjectName}-${EnvName}-incident-service'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${EnvName}'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"ALB requests and 5xx","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${LbName}"],["AWS/ApplicationELB","HTTPCode_Target_5XX_Count","LoadBalancer","${LbName}"]]}},
+              {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"ECS CPU","region":"${AWS::Region}","stat":"Average","period":60,"metrics":[["AWS/ECS","CPUUtilization","ClusterName","${ClusterName}","ServiceName","${ProjectName}-${EnvName}-deploy-service"],["AWS/ECS","CPUUtilization","ClusterName","${ClusterName}","ServiceName","${ProjectName}-${EnvName}-incident-service"]]}},
+              {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Queue depth (events and dead-letter)","region":"${AWS::Region}","stat":"Maximum","period":60,"metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${EventsQueueName}"],["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${DlqName}"]]}}
+            ]
+          }
+        - LbName: {'Fn::ImportValue': !Sub '${PlatformStackName}-LoadBalancerFullName'}
+          ClusterName: {'Fn::ImportValue': !Sub '${PlatformStackName}-ClusterName'}
+          EventsQueueName: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsQueueName'}
+          DlqName: {'Fn::ImportValue': !Sub '${MessagingStackName}-DeadLetterQueueName'}
+
+Outputs:
+  DashboardName:
+    Value: !Ref Dashboard
+    Export:
+      Name: !Sub '${AWS::StackName}-DashboardName'

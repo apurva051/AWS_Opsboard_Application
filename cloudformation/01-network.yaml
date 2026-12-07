@@ -316,3 +316,13 @@ Outputs:
     Value: !Ref DbSecurityGroup
     Export:
       Name: !Sub '${AWS::StackName}-DbSecurityGroupId'
+  
+  NotifierSecurityGroupId:
+    Value: !Ref NotifierSecurityGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-NotifierSecurityGroupId'
+
+  DbRouteTableId:
+    Value: !Ref DbRouteTable
+    Export:
+      Name: !Sub '${AWS::StackName}-DbRouteTableId'

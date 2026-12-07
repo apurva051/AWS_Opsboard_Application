@@ -1,0 +1,142 @@
+# Shared platform pieces: ECS cluster, application load balancer, and the listener.
+# Target groups and the path rules (/api/deployments*, /api/incidents*) are added in the next round.
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Platform layer: ECS cluster, application load balancer and listener for the services.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: opsboard
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, production]
+  NetworkStackName:
+    Type: String
+    Description: Name of the network stack that contains the VPC, subnets and security groups
+    Default: opsboard-dev-network
+
+Resources:
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${ProjectName}-${EnvName}-cluster'
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${EnvName}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PublicSubnetIds'}]
+      SecurityGroups:
+        - {'Fn::ImportValue': !Sub '${NetworkStackName}-AlbSecurityGroupId'}
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-alb'
+
+  # Answers every request that matches no rule. The path rules are added in the next round.
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '404'
+            ContentType: application/json
+            MessageBody: '{"error":"not found"}'
+  
+  DeployTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${EnvName}-deploy-tg'
+      Port: 8080
+      Protocol: HTTP
+      VpcId: {'Fn::ImportValue': !Sub '${NetworkStackName}-VpcId'}
+      TargetType: ip
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  IncidentTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${EnvName}-incident-tg'
+      Port: 8080
+      Protocol: HTTP
+      VpcId: {'Fn::ImportValue': !Sub '${NetworkStackName}-VpcId'}
+      TargetType: ip
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  DeployListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/deployments*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref DeployTargetGroup
+  
+  IncidentListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/incidents*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref IncidentTargetGroup
+
+Outputs:
+  ClusterName:
+    Description: Name of the ECS cluster
+    Value: !Ref EcsCluster
+    Export:
+      Name: !Sub '${AWS::StackName}-ClusterName'
+
+  LoadBalancerDNSName:
+    Description: DNS name of the load balancer
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${AWS::StackName}-LoadBalancerDNSName'
+
+  DeployTargetGroupArn:
+    Value: !Ref DeployTargetGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-DeployTargetGroupArn'
+
+  IncidentTargetGroupArn:
+    Value: !Ref IncidentTargetGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-IncidentTargetGroupArn'
+  
+  LoadBalancerFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${AWS::StackName}-LoadBalancerFullName'

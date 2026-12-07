@@ -1,0 +1,30 @@
+version: 0.2
+
+# Runs in CodeBuild. Builds the three images, pushes them to ECR tagged with the build number,
+# and writes the files that the pipeline's ECS deploy actions read.
+phases:
+  pre_build:
+    commands:
+      - REGISTRY=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+      - IMAGE_TAG=build-$CODEBUILD_BUILD_NUMBER
+      - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $REGISTRY
+  build:
+    commands:
+      - docker build -t $REGISTRY/$PROJECT_PREFIX-deploy-service:$IMAGE_TAG services/deploy-service
+      - docker build -t $REGISTRY/$PROJECT_PREFIX-incident-service:$IMAGE_TAG services/incident-service
+      - docker build -t $REGISTRY/$PROJECT_PREFIX-notifier-service:$IMAGE_TAG services/notifier
+  post_build:
+    commands:
+      - docker push $REGISTRY/$PROJECT_PREFIX-deploy-service:$IMAGE_TAG
+      - docker push $REGISTRY/$PROJECT_PREFIX-incident-service:$IMAGE_TAG
+      - docker push $REGISTRY/$PROJECT_PREFIX-notifier-service:$IMAGE_TAG
+      # 'name' must match the container name in the ECS task definition.
+      - printf '[{"name":"deploy-service","imageUri":"%s"}]' $REGISTRY/$PROJECT_PREFIX-deploy-service:$IMAGE_TAG > imagedefinitions-deploy.json
+      - printf '[{"name":"incident-service","imageUri":"%s"}]' $REGISTRY/$PROJECT_PREFIX-incident-service:$IMAGE_TAG > imagedefinitions-incident.json
+      - printf '[{"name":"notifier-service","imageUri":"%s"}]' $REGISTRY/$PROJECT_PREFIX-notifier-service:$IMAGE_TAG > imagedefinitions-notifier.json
+
+artifacts:
+  files:
+    - imagedefinitions-deploy.json
+    - imagedefinitions-incident.json
+    - imagedefinitions-notifier.json

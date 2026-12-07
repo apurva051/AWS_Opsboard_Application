@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Transit Gateway lab: a second "tools" VPC connected to the OpsBoard VPC through a Transit Gateway,
+  so that the tools network can reach the private database. Delete this stack right after testing.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: opsboard
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, production]
+  NetworkStackName:
+    Type: String
+    Default: opsboard-dev-network
+  ToolsVpcCidr:
+    Type: String
+    Default: 10.1.0.0/16
+    Description: Must not overlap with the OpsBoard VPC (10.0.0.0/16)
+
+Resources:
+  # The hub. Every VPC attaches to it once, instead of peering with every other VPC.
+  TransitGateway:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: !Sub '${ProjectName}-${EnvName} hub'
+      DefaultRouteTableAssociation: enable
+      DefaultRouteTablePropagation: enable
+      DnsSupport: enable
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-tgw'
+
+  ToolsVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref ToolsVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-tools-vpc'
+
+  ToolsSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ToolsVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.1.0.0/24
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-tools-subnet'
+
+  ToolsRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ToolsVpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-tools-rt'
+
+  ToolsSubnetRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ToolsSubnet
+      RouteTableId: !Ref ToolsRouteTable
+
+  # Each VPC connects to the gateway through an attachment placed in its subnets.
+  AppVpcAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: {'Fn::ImportValue': !Sub '${NetworkStackName}-VpcId'}
+      SubnetIds: !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PrivateSubnetIds'}]
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-app-attachment'
+
+  ToolsVpcAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref ToolsVpc
+      SubnetIds:
+        - !Ref ToolsSubnet
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${EnvName}-tools-attachment'
+
+  # Tools VPC: traffic for the OpsBoard VPC goes to the Transit Gateway.
+  ToolsToAppRoute:
+    Type: AWS::EC2::Route
+    DependsOn: [AppVpcAttachment, ToolsVpcAttachment]
+    Properties:
+      RouteTableId: !Ref ToolsRouteTable
+      DestinationCidrBlock: 10.0.0.0/16
+      TransitGatewayId: !Ref TransitGateway
+
+  # OpsBoard database subnets: the return path for replies to the tools VPC.
+  DbToToolsRoute:
+    Type: AWS::EC2::Route
+    DependsOn: [AppVpcAttachment, ToolsVpcAttachment]
+    Properties:
+      RouteTableId: {'Fn::ImportValue': !Sub '${NetworkStackName}-DbRouteTableId'}
+      DestinationCidrBlock: !Ref ToolsVpcCidr
+      TransitGatewayId: !Ref TransitGateway
+
+  # Allow PostgreSQL from the tools network into the database security group.
+  DbIngressFromTools:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {'Fn::ImportValue': !Sub '${NetworkStackName}-DbSecurityGroupId'}
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      CidrIp: !Ref ToolsVpcCidr
+      Description: PostgreSQL from the tools VPC through the Transit Gateway
+
+Outputs:
+  TransitGatewayId:
+    Value: !Ref TransitGateway
+    Export:
+      Name: !Sub '${AWS::StackName}-TransitGatewayId'
+
+  ToolsVpcId:
+    Value: !Ref ToolsVpc
+    Export:
+      Name: !Sub '${AWS::StackName}-ToolsVpcId'

@@ -1,0 +1,399 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Services layer: log group, IAM roles, task definitions and ECS services.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: opsboard
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, production]
+  NetworkStackName:
+    Type: String
+    Description: Stack that exports the VPC, subnets and security groups
+    Default: opsboard-dev-network
+  DataStackName:
+    Type: String
+    Description: Stack that exports the RDS endpoint and the database secret
+    Default: opsboard-dev-data
+  MessagingStackName:
+    Type: String
+    Description: Stack that exports the SNS topics and the SQS queue
+    Default: opsboard-dev-messaging
+  EcrStackName:
+    Type: String
+    Description: Stack that exports the container repository URIs
+    Default: opsboard-dev-ecr
+  PlatformStackName:
+    Type: String
+    Description: Stack that exports the ECS cluster and the target groups
+    Default: opsboard-dev-platform
+  ImageTag:
+    Type: String
+    Description: The tag of the Docker images to deploy
+    Default: v1
+  ApiDesiredCount:
+    Type: Number
+    Description: Number of API tasks. Start at 0, scale up after the databases are created.
+    Default: 0
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: Must match the architecture your images were built for
+
+Resources:
+  # One log group shared by all three services. Each service writes to its own stream prefix.
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${ProjectName}-${EnvName}'
+      RetentionInDays: 7
+
+  # Used by ECS itself (not by your code): pull images from ECR, write logs,
+  # and fetch the database password from Secrets Manager before the container starts.
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: {'Fn::ImportValue': !Sub '${DataStackName}-DbSecretArn'}
+
+  # Task roles: used by your application code while it runs. One per service, least privilege.
+  DeployTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: deploy-task-policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsTopicArn'}
+
+  IncidentTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: incident-task-policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsTopicArn'}
+
+  # The notifier reads events from the queue and publishes alerts. It must NOT publish to the events topic.
+  NotifierTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: notifier-task-policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsQueueArn'}
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+
+  # ---------------- Task definitions (the recipe for each container) ----------------
+
+  DeployTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${EnvName}-deploy-service'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt DeployTaskRole.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ContainerDefinitions:
+        - Name: deploy-service
+          Image: !Sub
+            - '${RepoUri}:${ImageTag}'
+            - RepoUri: {'Fn::ImportValue': !Sub '${EcrStackName}-DeployServiceRepoUri'}
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: DB_HOST
+              Value: {'Fn::ImportValue': !Sub '${DataStackName}-DbEndpointAddress'}
+            - Name: DB_PORT
+              Value: '5432'
+            - Name: DB_NAME
+              Value: deploydb
+            - Name: DB_USER
+              Value: dbadmin
+            - Name: EVENT_TOPIC_ARN
+              Value: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsTopicArn'}
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+          # The password never appears in this file: ECS fetches it from Secrets Manager at start-up.
+          # ':password::' selects the 'password' field of the secret's JSON.
+          Secrets:
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub
+                - '${SecretArn}:password::'
+                - SecretArn: {'Fn::ImportValue': !Sub '${DataStackName}-DbSecretArn'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: deploy
+
+  IncidentTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${EnvName}-incident-service'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt IncidentTaskRole.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ContainerDefinitions:
+        - Name: incident-service
+          Image: !Sub
+            - '${RepoUri}:${ImageTag}'
+            - RepoUri: {'Fn::ImportValue': !Sub '${EcrStackName}-IncidentServiceRepoUri'}
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: DB_HOST
+              Value: {'Fn::ImportValue': !Sub '${DataStackName}-DbEndpointAddress'}
+            - Name: DB_PORT
+              Value: '5432'
+            - Name: DB_NAME
+              Value: incidentdb
+            - Name: DB_USER
+              Value: dbadmin
+            - Name: EVENT_TOPIC_ARN
+              Value: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsTopicArn'}
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+          # The password never appears in this file: ECS fetches it from Secrets Manager at start-up.
+          # ':password::' selects the 'password' field of the secret's JSON.
+          Secrets:
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub
+                - '${SecretArn}:password::'
+                - SecretArn: {'Fn::ImportValue': !Sub '${DataStackName}-DbSecretArn'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: incident
+
+  # The notifier pulls work from a queue: no port, no database, no password.
+  NotifierTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${EnvName}-notifier-service'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt NotifierTaskRole.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ContainerDefinitions:
+        - Name: notifier-service
+          Image: !Sub
+            - '${RepoUri}:${ImageTag}'
+            - RepoUri: {'Fn::ImportValue': !Sub '${EcrStackName}-NotifierServiceRepoUri'}
+          Essential: true
+          Environment:
+            - Name: QUEUE_URL
+              Value: {'Fn::ImportValue': !Sub '${MessagingStackName}-EventsQueueUrl'}
+            - Name: ALERT_TOPIC_ARN
+              Value: {'Fn::ImportValue': !Sub '${MessagingStackName}-AlertsTopicArn'}
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: notifier
+
+  # ---------------- ECS services (keep N copies running, replace failures, attach to the ALB) ----------------
+
+  DeployService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub '${ProjectName}-${EnvName}-deploy-service'
+      Cluster: {'Fn::ImportValue': !Sub '${PlatformStackName}-ClusterName'}
+      LaunchType: FARGATE
+      DesiredCount: !Ref ApiDesiredCount
+      TaskDefinition: !Ref DeployTaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PrivateSubnetIds'}]
+          SecurityGroups:
+            - {'Fn::ImportValue': !Sub '${NetworkStackName}-AppSecurityGroupId'}
+      LoadBalancers:
+        - ContainerName: deploy-service
+          ContainerPort: 8080
+          TargetGroupArn: {'Fn::ImportValue': !Sub '${PlatformStackName}-DeployTargetGroupArn'}
+
+  IncidentService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub '${ProjectName}-${EnvName}-incident-service'
+      Cluster: {'Fn::ImportValue': !Sub '${PlatformStackName}-ClusterName'}
+      LaunchType: FARGATE
+      DesiredCount: !Ref ApiDesiredCount
+      TaskDefinition: !Ref IncidentTaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PrivateSubnetIds'}]
+          SecurityGroups:
+            - {'Fn::ImportValue': !Sub '${NetworkStackName}-AppSecurityGroupId'}
+      LoadBalancers:
+        - ContainerName: incident-service
+          ContainerPort: 8080
+          TargetGroupArn: {'Fn::ImportValue': !Sub '${PlatformStackName}-IncidentTargetGroupArn'}
+
+  # The notifier has no load balancer and no database, so it can run from the first deploy.
+  NotifierService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub '${ProjectName}-${EnvName}-notifier-service'
+      Cluster: {'Fn::ImportValue': !Sub '${PlatformStackName}-ClusterName'}
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref NotifierTaskDefinition
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PrivateSubnetIds'}]
+          SecurityGroups:
+            - {'Fn::ImportValue': !Sub '${NetworkStackName}-NotifierSecurityGroupId'}
+
+  # ---------------- One-off task: creates deploydb and incidentdb inside RDS ----------------
+  # Not an ECS service. Run it by hand with 'aws ecs run-task' after the database is available.
+  DbInitTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${EnvName}-db-init'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ContainerDefinitions:
+        - Name: db-init
+          Image: public.ecr.aws/docker/library/postgres:16-alpine
+          Essential: true
+          EntryPoint: [sh, -c]
+          Command:
+            - |
+              set -e
+              psql -c 'SELECT 1'
+              psql -c 'CREATE DATABASE deploydb' || echo 'deploydb already exists'
+              psql -c 'CREATE DATABASE incidentdb' || echo 'incidentdb already exists'
+              echo init-complete
+          Environment:
+            - Name: PGHOST
+              Value: {'Fn::ImportValue': !Sub '${DataStackName}-DbEndpointAddress'}
+            - Name: PGPORT
+              Value: '5432'
+            - Name: PGUSER
+              Value: dbadmin
+            - Name: PGDATABASE
+              Value: postgres
+          Secrets:
+            - Name: PGPASSWORD
+              ValueFrom: !Sub
+                - '${SecretArn}:password::'
+                - SecretArn: {'Fn::ImportValue': !Sub '${DataStackName}-DbSecretArn'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: dbinit

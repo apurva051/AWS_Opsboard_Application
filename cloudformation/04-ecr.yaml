@@ -1,3 +1,5 @@
+#ECS can't pull an image from your laptop, so you push your three images there first. This file consists of three ECR repositories, one for each service. 
+#The image scanning configuration is set to scan on push, and the image tag mutability is set to mutable. The repositories are also set to be emptied on delete.
 AWSTemplateFormatVersion: '2010-09-09'
 Description: 
   Responsible for creating the ECR repository and securely managing container images.
